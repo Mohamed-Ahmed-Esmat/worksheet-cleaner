@@ -10,8 +10,14 @@ clean pages into a PDF. Engines:
 """
 
 import hashlib
+import logging
 import os
+import queue
+import threading
+import time
+from concurrent.futures import Future
 from datetime import datetime, timedelta, timezone
+from typing import Callable, Optional
 
 import cv2
 import numpy as np
@@ -50,6 +56,33 @@ st.markdown(
 
 # Fresh instance to prevent stale cache across reloads
 cleaner = WorksheetCleaner()
+
+
+def setup_logging() -> None:
+    """
+    The app's own log lines (model calls, timings) go to stderr: the terminal
+    when run locally, "Manage app" -> logs on Streamlit Community Cloud.
+    LOG_LEVEL (DEBUG / INFO / WARNING / ERROR) sets how much is logged; default
+    INFO. The thread name in each line tells which page (and model) it is about.
+    """
+    root = logging.getLogger("worksheet_cleaner")
+    if root.handlers:  # Streamlit re-runs this script on every interaction
+        return
+    handler = logging.StreamHandler()
+    handler.setFormatter(logging.Formatter(
+        "%(asctime)s %(levelname)s [%(threadName)s] %(name)s: %(message)s", "%H:%M:%S"
+    ))
+    root.addHandler(handler)
+    name = os.environ.get("LOG_LEVEL", "INFO").strip().upper()
+    level = logging.getLevelName(name)
+    root.setLevel(level if isinstance(level, int) else logging.INFO)
+    root.propagate = False
+    if not isinstance(level, int):
+        root.warning("LOG_LEVEL=%r is not a log level; using INFO", name)
+
+
+setup_logging()
+log = logging.getLogger("worksheet_cleaner.app")
 
 
 API_KEYS = {
@@ -104,27 +137,100 @@ def exhausted_models(api_key: str) -> set:
     return store.setdefault((key_id, day), set())
 
 
+def remember_quota(future: Future, skip: set) -> None:
+    """
+    Adds the models whose daily quota a page used up to `skip`. Runs as a done
+    callback, so this happens even when the page was abandoned by a rerun.
+    """
+    error = future.exception()
+    if error is None:
+        skip.update(future.result().exhausted)
+    elif isinstance(error, retypeset.RetypeError):
+        skip.update(error.exhausted)
+
+
+def run_with_live_status(
+    status, label: str, work: Callable, on_done: Optional[Callable[[Future], None]] = None,
+    thread_name: str = "page",
+):
+    """
+    Runs work(report, cancelled) in a worker thread and shows its progress
+    messages live in `status`, with a running timer. Streamlit elements may only
+    be changed from the script thread, so the worker just queues its messages
+    and this loop writes them. If the script is interrupted (Stop, or a rerun),
+    `cancelled` is set so the work starts no further model calls.
+    """
+    messages: "queue.Queue[str]" = queue.Queue()
+    cancelled = threading.Event()
+    started = time.monotonic()
+
+    def show_messages() -> None:
+        while True:
+            try:
+                message = messages.get_nowait()
+            except queue.Empty:
+                return
+            status.text(f"{time.monotonic() - started:5.1f} s  {message}")  # verbatim, no markdown
+
+    future = retypeset.run_in_daemon_thread(work, messages.put, cancelled, name=thread_name)
+    if on_done:
+        future.add_done_callback(on_done)
+    try:
+        while not future.done():
+            show_messages()
+            status.update(label=f"{label} ({time.monotonic() - started:.0f} s)")
+            time.sleep(0.3)
+        show_messages()
+        return future.result()
+    finally:
+        if not future.done():  # interrupted: a rerun must not wait for a slow model call
+            cancelled.set()
+
+
 def retype_one_page(
     page_no: int, fname: str, file_bytes: bytes, api_key: str, verify: bool, show_preview: bool
 ) -> bytes:
     """Re-typesets one photo, shows notes/warnings/preview, and returns its PDF (b"" on failure)."""
+    started = time.monotonic()
     page_bytes = cleaner.normalize_image_bytes(file_bytes)
     skip = exhausted_models(api_key)
-    try:
-        result = retypeset.transcribe_page(page_bytes, api_key, verify=verify, skip=skip)
-    except retypeset.RetypeError as e:
-        skip.update(e.exhausted)
-        st.error(f"Page {page_no} ({fname}): {e}")
+    failure = ""
+    page_pdf = b""
+    with st.status(f"Page {page_no}: reading...", expanded=False) as status:
+        try:
+            result = run_with_live_status(
+                status,
+                f"Page {page_no}: reading",
+                lambda report, cancelled: retypeset.transcribe_page(
+                    page_bytes, api_key, verify=verify, skip=set(skip), on_progress=report,
+                    cancelled=cancelled,
+                ),
+                on_done=lambda future: remember_quota(future, skip),
+                thread_name=f"page{page_no}",
+            )
+        except retypeset.RetypeError as e:
+            failure = str(e)
+        else:
+            # Render the page on its own first: the preview needs it, and a page
+            # that cannot be rendered must not break the PDF of the other pages.
+            layout_started = time.monotonic()
+            status.text(f"{layout_started - started:5.1f} s  Laying out the page...")
+            try:
+                page_pdf = retypeset.render_page(result.html)
+            except RuntimeError as e:
+                failure = f"could not lay out the page, so it is left out ({e})"
+            layout_seconds = time.monotonic() - layout_started
+        seconds = time.monotonic() - started
+        if failure:
+            status.update(label=f"Page {page_no}: failed after {seconds:.0f} s", state="error")
+        else:
+            status.text(f"{seconds:5.1f} s  Laid out in {layout_seconds:.1f} s")
+            status.update(label=f"Page {page_no}: done in {seconds:.0f} s", state="complete")
+    if failure:
+        log.warning("page %d: failed after %.1f s: %s", page_no, seconds, failure)
+        st.error(f"Page {page_no} ({fname}): {failure}")
         return b""
-    skip.update(result.exhausted)
-
-    # Render the page on its own first: the preview needs it, and a page that
-    # cannot be rendered must not break the PDF of the other pages.
-    try:
-        page_pdf = retypeset.render_page(result.html)
-    except RuntimeError as e:
-        st.error(f"Page {page_no} ({fname}): could not lay out the page, so it is left out ({e}).")
-        return b""
+    log.info("page %d: done in %.1f s (layout %.1f s)", page_no, seconds, layout_seconds)
 
     checked = f", checked by {result.verify_model}" if result.verify_model else ""
     st.caption(f"Page {page_no}: read by {result.model}{checked}.")
@@ -388,6 +494,7 @@ def main():
             status_text = st.empty()
             processed_images = []
             retyped_pdfs = []
+            run_started = time.monotonic()
 
             for i, (fname, file_bytes) in enumerate(all_uploads):
                 marks = []
@@ -445,7 +552,11 @@ def main():
 
                 progress_bar.progress((i + 1) / len(all_uploads))
 
+            run_seconds = time.monotonic() - run_started
+            log.info("%d page(s) processed in %.1f s with %s", len(all_uploads), run_seconds,
+                     cleaning_engine)
             if retyped_pdfs or processed_images:
+                st.caption(f"{len(all_uploads)} page(s) processed in {run_seconds:.0f} s.")
                 status_text.text("📄 Assembling clean pages into printable PDF...")
                 if retyped_pdfs:
                     try:  # each page was already rendered (and checked) on its own

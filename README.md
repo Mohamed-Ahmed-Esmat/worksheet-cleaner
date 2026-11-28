@@ -17,11 +17,15 @@ The app has four cleaning engines (pick one in the sidebar):
    pen circles, shadows and watermarks never make it into the output, and no printed letter is
    redrawn as pixels.
    - Models are tried in order: `gemini-robotics-er-2-preview` (most faithful, ~20 free pages a
-     day), then `gemini-3-flash-preview`, then `gemma-4-26b-a4b-it` (free, slower). A model that
-     runs out of quota or is overloaded is skipped for the rest of the session.
+     day), then `gemini-3-flash-preview`, then `gemma-4-26b-a4b-it` (free, slower). A model whose
+     daily quota runs out is skipped for the rest of the day; one that is overloaded is skipped
+     for that page.
    - **Double-check (on by default):** a second, different model reads the page too, and every
      line the two readings disagree on is listed for you to check. A reader can silently misread
      a printed word hidden under a student's circle, so check flagged lines before printing.
+     Both readings run at the same time, so a page takes about as long as the slower model.
+   - While a page is being read, a status box shows each step live (which model is reading,
+     retries, how long each took); expand it to see the details.
    - The model's HTML is sanitized (simple formatting tags only, no links, scripts or remote
      resources) before rendering.
    - Pictures, drawings and diagrams are cropped from the photo (the model only gives their
@@ -98,12 +102,33 @@ streamlit run app.py
 ```
 The app will open in your default web browser at `http://localhost:8501`.
 
+### Logs
+The app logs every model call (result, seconds, token counts), every retry and fallback, and a
+timing summary per page. API keys and page content are never logged.
+- **Locally:** the lines appear in the terminal running `streamlit run app.py`.
+- **Streamlit Community Cloud:** open the app while signed in as its owner, click **Manage app**
+  (bottom right), and the logs panel shows them live.
+- Set `LOG_LEVEL=WARNING` to see only retries and failures, or `LOG_LEVEL=DEBUG` to also see
+  what is sent to each model.
+- The name in brackets is the page (and the model) a line is about. File names are not logged,
+  because they often contain a student's name.
+
+Example (a real page; both models read it at the same time):
+```
+17:38:03 INFO [page1:gemini-3-flash-preview] worksheet_cleaner.gemini: gemini-3-flash-preview: HTTP 200 in 4.1 s, tokens in=1583 out=907 thinking=0
+17:38:04 INFO [page1:gemini-robotics-er-2-preview] worksheet_cleaner.gemini: gemini-robotics-er-2-preview: HTTP 200 in 4.3 s, tokens in=1583 out=819 thinking=0
+17:38:04 INFO [page1] worksheet_cleaner.retypeset: page read in 4.3 s: gemini-robotics-er-2-preview 4.3 s, gemini-3-flash-preview 4.1 s; 1 line(s) flagged, 0/0 picture(s) placed, 0 model(s) failed
+```
+When a model is busy or out of quota you will see lines such as
+`gemma-4-26b-a4b-it attempt 1: HTTP 503 (busy) after 1.2 s, retrying in 2 s` or
+`gemini-robotics-er-2-preview: HTTP 429 (daily limit, retry after 41s) after 0.5 s`.
+
 ### Running the Tests
 ```bash
 pip install -r requirements-dev.txt
 pytest
 ```
-The tests mock OpenRouter, so they need no API key and make no network calls.
+The tests mock every API call (Gemini and OpenRouter), so they need no API key and make no network calls.
 
 ## Deployment to Streamlit Community Cloud
 

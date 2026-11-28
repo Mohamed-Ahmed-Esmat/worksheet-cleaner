@@ -1,7 +1,10 @@
 """App-level tests for the Re-typeset engine, run with Streamlit's AppTest (no API calls)."""
 
 import os
+import sys
+import threading
 
+import pytest
 from streamlit.testing.v1 import AppTest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -114,6 +117,49 @@ def test_page_read_by_one_model_only_gets_a_warning_when_checking_was_asked_for(
     assert not any(w.startswith("Page 4") for w in warnings)
 
 
+def _live_status_page(repo):
+    import os
+    import sys
+    import time
+    from unittest import mock
+
+    sys.path.insert(0, repo)
+    import app
+    import retypeset as rt
+
+    photo = open(os.path.join(repo, "table_crop.png"), "rb").read()
+    result = rt.RetypeResult(html="<p>x</p>", model=rt.RETYPE_CHAIN[0], verify_model=rt.RETYPE_CHAIN[1])
+
+    def slow_reading(page_bytes, api_key, verify, skip, on_progress, cancelled=None):
+        on_progress("Reading with model-a...")
+        time.sleep(0.8)
+        on_progress("model-a read the page in 0.8 s")
+        return result
+
+    def failing_reading(page_bytes, api_key, verify, skip, on_progress, cancelled=None):
+        on_progress("Reading with model-a...")
+        raise rt.RetypeError("No model could read the page. model-a: failed.")
+
+    with mock.patch.object(rt, "transcribe_page", side_effect=slow_reading):
+        app.retype_one_page(1, "p.png", photo, "AIzaKey", True, False)
+    with mock.patch.object(rt, "transcribe_page", side_effect=failing_reading):
+        app.retype_one_page(2, "q.png", photo, "AIzaKey", True, False)
+
+
+def test_reading_progress_and_timings_are_shown_live():
+    at = _run(_live_status_page)
+    assert not at.exception
+    lines = [t.value for t in at.text]
+    assert any(line.endswith("Reading with model-a...") for line in lines)
+    assert any(line.endswith("model-a read the page in 0.8 s") for line in lines)
+    assert any("Laid out in" in line for line in lines)
+    assert any(e.value.startswith("Page 2 (q.png): No model could read the page") for e in at.error)
+    states = [(s.label.split(":")[0], s.state) for s in at.get("status")]
+    assert states == [("Page 1", "complete"), ("Page 2", "error")]
+    labels = [s.label for s in at.get("status")]
+    assert "done in" in labels[0] and "failed after" in labels[1]
+
+
 def test_retypeset_is_the_default_engine_and_all_engines_load():
     at = AppTest.from_file(os.path.join(REPO, "app.py"), default_timeout=60).run()
     assert not at.exception
@@ -122,3 +168,100 @@ def test_retypeset_is_the_default_engine_and_all_engines_load():
     for option in engine.options:
         at.sidebar.radio[0].set_value(option).run()
         assert not at.exception, option
+
+
+
+# ---------------------------------------------------------------------------
+# run_with_live_status / remember_quota without a Streamlit run
+# ---------------------------------------------------------------------------
+class FakeStatus:
+    """Collects what run_with_live_status shows; tells the test when a line arrived."""
+
+    def __init__(self):
+        self.lines, self.labels = [], []
+        self.saw_first_step = threading.Event()
+
+    def text(self, line):
+        self.lines.append(line)
+        if line.endswith("step one"):
+            self.saw_first_step.set()
+
+    def update(self, label=None, state=None):
+        self.labels.append(label)
+
+
+def _import_app():
+    sys.path.insert(0, REPO)
+    import app  # noqa: E402
+
+    return app
+
+
+def test_progress_is_shown_while_the_work_is_still_running():
+    app = _import_app()
+    status = FakeStatus()
+
+    def work(report, cancelled):
+        report("step one")
+        # finishes only after the script thread has shown "step one": proves it is live
+        assert status.saw_first_step.wait(5), "progress was not shown while working"
+        report("step two")
+        return "done"
+
+    assert app.run_with_live_status(status, "Page 1: reading", work) == "done"
+    assert [line.split(" s  ", 1)[1] for line in status.lines] == ["step one", "step two"]
+    assert all(label.startswith("Page 1: reading (") for label in status.labels)
+
+
+def test_interrupted_page_is_cancelled_and_still_records_used_up_quota():
+    app = _import_app()
+    import retypeset as rt
+
+    class Interrupted(Exception):
+        pass
+
+    class InterruptingStatus(FakeStatus):
+        def update(self, label=None, state=None):
+            raise Interrupted()  # what Streamlit does on Stop / rerun
+
+    finished = threading.Event()
+    skip = set()
+
+    def work(report, cancelled):
+        assert cancelled.wait(5), "the work was not told to stop"
+        finished.set()
+        raise rt.RetypeError("abandoned", {"model-a"})
+
+    with pytest.raises(Interrupted):
+        app.run_with_live_status(InterruptingStatus(), "Page 1", work,
+                                 on_done=lambda f: app.remember_quota(f, skip))
+    assert finished.wait(5) and _wait_until(lambda: skip == {"model-a"})
+
+
+def _wait_until(condition, seconds=5.0):
+    import time
+
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if condition():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def test_remember_quota_reads_results_and_page_errors():
+    from concurrent.futures import Future
+
+    app = _import_app()
+    import retypeset as rt
+
+    skip = set()
+    ok = Future()
+    ok.set_result(rt.RetypeResult(html="", model="m", exhausted={"model-a"}))
+    failed = Future()
+    failed.set_exception(rt.RetypeError("no", {"model-b"}))
+    crashed = Future()
+    crashed.set_exception(ValueError("unrelated"))
+    for future in (ok, failed, crashed):
+        app.remember_quota(future, skip)
+    assert skip == {"model-a", "model-b"}
