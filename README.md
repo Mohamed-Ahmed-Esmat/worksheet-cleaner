@@ -17,9 +17,10 @@ The app has four cleaning engines (pick one in the sidebar):
    pen circles, shadows and watermarks never make it into the output, and no printed letter is
    redrawn as pixels.
    - Models are tried in order: `gemini-robotics-er-2-preview` (most faithful, ~20 free pages a
-     day), then `gemini-3-flash-preview`, then `gemma-4-26b-a4b-it` (free, slower). A model whose
-     daily quota runs out is skipped for the rest of the day; one that is overloaded is skipped
-     for that page.
+     day), `gemini-3-flash-preview`, `gemini-3.1-flash-lite` (fastest), then `gemma-4-26b-a4b-it`
+     (free, slow, last resort). A model whose daily quota runs out is skipped for the rest of the
+     day; one that is overloaded is skipped for that page. In a November 2026 benchmark on real
+     booklet pages the first three got 0–0.2% of printed words wrong and leaked no handwriting.
    - **Double-check (on by default):** a second, different model reads the page too, and every
      line the two readings disagree on is listed for you to check. A reader can silently misread
      a printed word hidden under a student's circle, so check flagged lines before printing.

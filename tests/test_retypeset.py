@@ -32,6 +32,7 @@ def test_production_chain_order():
     assert PRODUCTION_CHAIN == (
         "gemini-robotics-er-2-preview",
         "gemini-3-flash-preview",
+        "gemini-3.1-flash-lite",
         "gemma-4-26b-a4b-it",
     )
 

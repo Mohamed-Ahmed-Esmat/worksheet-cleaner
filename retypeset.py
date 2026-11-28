@@ -46,12 +46,18 @@ from gemini_client import GeminiError, call_gemini, image_part
 log = logging.getLogger("worksheet_cleaner.retypeset")
 Progress = Callable[[str], None]
 
-# Best first. Robotics-ER 2 was the most faithful reader in testing (3-6 s per
-# page, free tier ~20 pages/day); Gemini 3 Flash is a fast free fallback;
-# Gemma 4 is free with no paid tier but slower (10-27 s) and often busy.
+# Best first, from a benchmark on real booklet pages (Nov 2026, free tier):
+# - Robotics-ER 2: no errors, ~3 s per page, but only ~20 free pages a day.
+# - Gemini 3 Flash Preview: 0.2% word errors, ~4 s; marked "legacy" by Google.
+# - Gemini 3.1 Flash-Lite: 0.2% word errors, ~2 s; supported until at least May 2027.
+# - Gemma 4 26B: 0.6% word errors, ~21 s; free with no paid tier, a last resort.
+# Not used: Gemini 4 Hydrogen and 3.6/3.8 Flash (accurate, but their free quota
+# ran out or they were "busy" after a few pages); Flash-Lite Latest (added text
+# and leaked handwriting); Gemini 4 Argon/Carbon/Neon (no free tier).
 RETYPE_CHAIN = (
     "gemini-robotics-er-2-preview",
     "gemini-3-flash-preview",
+    "gemini-3.1-flash-lite",
     "gemma-4-26b-a4b-it",
 )
 
