@@ -41,6 +41,7 @@ from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tupl
 import cv2
 import numpy as np
 
+import openai_compat_client
 from gemini_client import GeminiError, call_gemini, image_part
 
 log = logging.getLogger("worksheet_cleaner.retypeset")
@@ -50,15 +51,28 @@ Progress = Callable[[str], None]
 # - Robotics-ER 2: no errors, ~3 s per page, but only ~20 free pages a day.
 # - Gemini 3 Flash Preview: 0.2% word errors, ~4 s; marked "legacy" by Google.
 # - Gemini 3.1 Flash-Lite: 0.2% word errors, ~2 s; supported until at least May 2027.
-# - Gemma 4 26B: 0.6% word errors, ~21 s; free with no paid tier, a last resort.
+# - Gemma 4 26B: 0.6% word errors, ~21 s; free with no paid tier.
+# Other providers, used only when their keys are set (own free quotas, so they
+# keep pages flowing when Google's free tier is busy or used up), but less
+# accurate in the same benchmark (Dec 2026), so they come last:
+# - Groq, Qwen 3.8 27B: 2.7% word errors, ~2 s; misreads some words
+#   ("Surfboard" for "Surfbrett") and copied a handwritten "Ich". Free: 100
+#   requests a day and 1,000 output tokens a minute, so about one page a minute.
+# - Cloudflare Workers AI, the same Gemma 4 26B: 6.7% word errors, ~14 s; it
+#   sees the photo at ~270 image tokens, so it blanks circled words and merges
+#   table rows. Free: ~15 of 10,000 daily neurons a page; nothing kept.
+#   (Thinking does not help: pages took over 3 minutes.)
 # Not used: Gemini 4 Hydrogen and 3.6/3.8 Flash (accurate, but their free quota
 # ran out or they were "busy" after a few pages); Flash-Lite Latest (added text
-# and leaked handwriting); Gemini 4 Argon/Carbon/Neon (no free tier).
+# and leaked handwriting); Gemini 4 Argon/Carbon/Neon (no free tier); NVIDIA's
+# free models and Mistral's free tier (their terms allow using the photos).
 RETYPE_CHAIN = (
     "gemini-robotics-er-2-preview",
     "gemini-3-flash-preview",
     "gemini-3.1-flash-lite",
     "gemma-4-26b-a4b-it",
+    "groq/qwen/qwen3.8-27b",
+    "cloudflare/@cf/google/gemma-4-26b-a4b-it",
 )
 
 RETYPE_PROMPT = """\
@@ -132,6 +146,11 @@ _PICTURE_MARGIN = 0.03       # crop this much (of the box size) around the model
 _MIN_PICTURE_PX = 24         # smaller crops are noise
 _MAX_PICTURE_AREA = 0.85     # a "picture" covering most of the photo is a misread page
 MAX_PICTURES_PER_PAGE = 12   # more is a misread page (or an attempt to bloat the PDF)
+# Waiting limits, so a busy or retrying model cannot stall the app. A healthy read
+# takes 2-21 s (Gemma on the Gemini API is the slowest).
+READ_TIMEOUT = 60       # seconds one model call may take before it is dropped
+PAGE_TIME_LIMIT = 90    # no model is started or waited for after this
+CHECK_WAIT = 30         # once one reading is in, the cross-check gets this much longer
 _MAX_TOTAL_PICTURE_AREA = 1.0  # all pictures together may not cover more than the photo
 _PICTURE_DPI = 200           # crops are scaled down to this print resolution
 _PICTURE_SPACING_CM = 0.9    # margins + line spacing around one picture block in a cell
@@ -264,18 +283,44 @@ def run_in_daemon_thread(fn: Callable, *args, name: str = "worker") -> Future:
     return future
 
 
-def _read_once(jpeg_bytes: bytes, api_key: str, model: str, report: Progress) -> _Reading:
+provider_of = openai_compat_client.provider_of
+
+
+def all_keys(api_key: str, extra_keys: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """One keys dict for every provider; `api_key` is the Gemini key."""
+    return {**(extra_keys or {}), "gemini": api_key or ""}
+
+
+def usable_models(
+    api_key: str, extra_keys: Optional[Dict[str, str]] = None,
+    chain: Optional[Sequence[str]] = None,
+) -> List[str]:
+    """The models of `chain` (default: RETYPE_CHAIN) whose provider has all its keys."""
+    keys = all_keys(api_key, extra_keys)
+    return [m for m in (RETYPE_CHAIN if chain is None else chain)
+            if openai_compat_client.has_keys(m, keys)]
+
+
+def _ask_model(jpeg_bytes: bytes, keys: Dict[str, str], model: str, on_retry: Progress) -> str:
+    if provider_of(model) == "gemini":
+        return call_gemini(
+            [image_part(jpeg_bytes), {"text": RETYPE_PROMPT}],
+            keys.get("gemini", ""),
+            model,
+            generation_config(model),
+            timeout=READ_TIMEOUT,
+            on_retry=on_retry,
+        )
+    return openai_compat_client.call_vision(model, RETYPE_PROMPT, jpeg_bytes, keys,
+                                            timeout=READ_TIMEOUT, on_retry=on_retry)
+
+
+def _read_once(jpeg_bytes: bytes, keys: Dict[str, str], model: str, report: Progress) -> _Reading:
     """One model reads the page. Raises _ReadFailure, or RetypeError for a rejected key."""
     started = time.monotonic()
     report(f"Reading with {model}...")
     try:
-        reply = call_gemini(
-            [image_part(jpeg_bytes), {"text": RETYPE_PROMPT}],
-            api_key,
-            model,
-            generation_config(model),
-            on_retry=lambda message: report(f"{model}: {message}"),
-        )
+        reply = _ask_model(jpeg_bytes, keys, model, lambda message: report(f"{model}: {message}"))
         raw_html, handwriting = parse_reply(reply)
         html, figures = sanitize_html(raw_html)
         if not text_lines(html):
@@ -284,9 +329,11 @@ def _read_once(jpeg_bytes: bytes, api_key: str, model: str, report: Progress) ->
         seconds = time.monotonic() - started
         if e.status in (401, 403) or "API key not valid" in str(e):
             log.warning("%s refused the API key after %.1f s (HTTP %s)", model, seconds, e.status)
-            raise RetypeError(f"The Gemini API key was rejected: {e}") from e
+            raise RetypeError(f"The {provider_of(model).title()} API key was rejected: {e}") from e
         if e.is_quota and e.daily_quota:
             failure = _ReadFailure("today's free quota is used up", daily_quota=True)
+        elif e.status == 413:  # too big for this free tier: retrying later pages won't help
+            failure = _ReadFailure("the page is too large for its free tier", daily_quota=True)
         elif e.is_quota:
             failure = _ReadFailure("per-minute limit reached for this page")
         else:
@@ -312,22 +359,37 @@ def transcribe_page(
     chain: Optional[Sequence[str]] = None,
     on_progress: Optional[Progress] = None,
     cancelled: Optional[threading.Event] = None,
+    extra_keys: Optional[Dict[str, str]] = None,
+    time_limit: float = PAGE_TIME_LIMIT,
+    check_wait: float = CHECK_WAIT,
 ) -> RetypeResult:
     """
     Reads one worksheet photo into sanitized HTML. With `verify`, a second,
     different model reads it too (at the same time) and disagreeing lines are
-    reported. `skip` lists models known to be out of quota (from earlier pages).
+    reported. `api_key` is the Gemini API key; `extra_keys` holds the keys of
+    other providers ("groq", "cloudflare_token", "cloudflare_account"). Models
+    whose provider has no key are left out. `skip` lists models known to be out
+    of quota (from earlier pages).
     `on_progress` receives short status messages; it may be called from worker
     threads. Once `cancelled` is set, no further model is started and the page
     ends with a RetypeError (which still carries the quota knowledge gained).
+    The page never waits longer than `time_limit` seconds, and once the first
+    reading is in, the cross-check gets at most `check_wait` more seconds; a
+    model still running then is left to finish in the background, unused.
     """
     report = on_progress or (lambda message: None)
     started = time.monotonic()
     chain = list(RETYPE_CHAIN if chain is None else chain)
+    keys = all_keys(api_key, extra_keys)
+    usable = usable_models(api_key, extra_keys, chain)
+    if not usable:
+        raise RetypeError("No API key is set for any of the models.")
     skip = set(skip)
-    pending = [m for m in chain if m not in skip]
+    pending = [m for m in usable if m not in skip]
     if skip:
         log.info("skipping %s (daily free quota used up earlier)", ", ".join(sorted(skip)))
+    if len(usable) < len(chain):
+        log.debug("no key for %s", ", ".join(m for m in chain if m not in usable))
     if not pending:
         raise RetypeError("Every model's free quota is used up for now. Try again later.")
 
@@ -335,24 +397,49 @@ def transcribe_page(
     exhausted: Set[str] = set()
     readings: List[_Reading] = []
     failed: List[str] = []
-    rejected: Optional[RetypeError] = None
+    rejected: Optional[RetypeError] = None  # the first rejection (raised if nothing read the page)
     running: Dict[Future, str] = {}
     need = 2 if verify else 1
     thread_name = threading.current_thread().name
+    deadline = started + time_limit
+    check_deadline: Optional[float] = None  # set when the first reading is in
+    timed_out: List[str] = []
+
+    def out_of_time() -> bool:
+        now = time.monotonic()
+        return now >= deadline or (check_deadline is not None and now >= check_deadline)
 
     def fill_slots() -> None:
         # Keep `need` reads going: a model that fails is replaced at once, so a
         # quick failure (e.g. out of quota) does not wait for the slower read.
-        while (pending and len(running) + len(readings) < need and rejected is None
-               and not (cancelled and cancelled.is_set())):
-            model = pending.pop(0)
-            future = run_in_daemon_thread(_read_once, jpeg_bytes, api_key, model, report,
+        # The two readings must come from different models (the same model served
+        # by two providers would repeat its own mistakes).
+        while len(running) + len(readings) < need and not (cancelled and cancelled.is_set()):
+            if out_of_time():
+                return
+            in_use = {openai_compat_client.base_model(m) for m in running.values()}
+            in_use |= {openai_compat_client.base_model(r.model) for r in readings}
+            model = next((m for m in pending if openai_compat_client.base_model(m) not in in_use),
+                         None)
+            if model is None:
+                return
+            pending.remove(model)
+            future = run_in_daemon_thread(_read_once, jpeg_bytes, keys, model, report,
                                           name=f"{thread_name}:{model}")
             running[future] = model
 
     fill_slots()
     while running:
-        done, _ = wait(running, return_when=FIRST_COMPLETED)
+        limit = deadline if check_deadline is None else min(deadline, check_deadline)
+        done, _ = wait(running, timeout=max(0.0, limit - time.monotonic()),
+                       return_when=FIRST_COMPLETED)
+        if not done:  # out of time: stop waiting for the models still running
+            timed_out = list(running.values())
+            waited = time.monotonic() - started
+            log.warning("stopped waiting for %s after %.1f s", ", ".join(timed_out), waited)
+            report(f"Stopped waiting for {', '.join(timed_out)} after {waited:.0f} s")
+            running.clear()
+            break
         for future in done:
             model = running.pop(future)
             try:
@@ -361,12 +448,17 @@ def transcribe_page(
                 failed.append(model)
                 if failure.daily_quota:
                     exhausted.add(model)
-                more = "; trying the next model." if pending and rejected is None else "."
+                more = "; trying the next model." if pending else "."
                 notes.append(f"{model}: {failure.reason}{more}")
             except RetypeError as e:
                 failed.append(model)
                 rejected = rejected or e
                 notes.append(f"{model}: {e}.")
+                # The key belongs to the whole provider: skip its other models.
+                provider = provider_of(model)
+                pending[:] = [m for m in pending if provider_of(m) != provider]
+        if readings and check_deadline is None:
+            check_deadline = time.monotonic() + check_wait
         fill_slots()
 
     if cancelled and cancelled.is_set() and len(readings) < need:
@@ -376,6 +468,11 @@ def transcribe_page(
     if not readings:
         if rejected is not None:
             raise RetypeError(str(rejected), exhausted) from rejected
+        if timed_out:
+            raise RetypeError(
+                f"No model finished reading the page within {time_limit:.0f} s, so it was "
+                "skipped. The models may be busy; try this page again in a minute. "
+                + " ".join(notes), exhausted)
         raise RetypeError("No model could read the page. " + " ".join(notes), exhausted)
     readings.sort(key=lambda r: chain.index(r.model))  # best model's reading first
     primary = readings[0]
@@ -386,6 +483,9 @@ def transcribe_page(
     if len(readings) > 1:
         result.verify_model = readings[1].model
         result.flagged = compare_readings(primary.html, readings[1].html)
+    elif verify and timed_out:
+        notes.append(f"{', '.join(timed_out)} was too slow to double-check the text, so it "
+                     "was not double-checked.")
     elif verify:
         reason = "No second model could read the page" if failed else \
             "No second model was available"

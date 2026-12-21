@@ -17,14 +17,33 @@ The app has four cleaning engines (pick one in the sidebar):
    pen circles, shadows and watermarks never make it into the output, and no printed letter is
    redrawn as pixels.
    - Models are tried in order: `gemini-robotics-er-2-preview` (most faithful, ~20 free pages a
-     day), `gemini-3-flash-preview`, `gemini-3.1-flash-lite` (fastest), then `gemma-4-26b-a4b-it`
-     (free, slow, last resort). A model whose daily quota runs out is skipped for the rest of the
-     day; one that is overloaded is skipped for that page. In a November 2026 benchmark on real
-     booklet pages the first three got 0–0.2% of printed words wrong and leaked no handwriting.
+     day), `gemini-3-flash-preview`, `gemini-3.1-flash-lite` (fastest), `gemma-4-26b-a4b-it` on
+     the Gemini API (free, slow), then, if their keys are set, Qwen 3.8 27B on Groq and Gemma 4
+     26B on Cloudflare. A model whose daily quota runs out is skipped for the rest of the day;
+     one that is overloaded is skipped for that page. In benchmarks on six real booklet pages
+     (November and December 2026) the share of printed words read wrong was:
+
+     | Model | Words wrong | Seconds per page |
+     |---|---|---|
+     | Robotics-ER 2 | 0.0% | ~3 |
+     | Gemini 3 Flash Preview | 0.2% | ~4 |
+     | Gemini 3.1 Flash-Lite | 0.2% | ~2 |
+     | Gemma 4 26B (Gemini API) | 0.6% | ~21 |
+     | Qwen 3.8 27B (Groq) | 2.7% | ~2 |
+     | Gemma 4 26B (Cloudflare) | 6.7% | ~14 |
+
+     Groq and Cloudflare also copied a student's handwritten word on one page, and Cloudflare
+     blanked out printed words a student had circled (it gets a low-resolution copy of the
+     photo). They are there so pages keep coming when Google's free models are used up; check
+     the flagged lines when they read a page.
    - **Double-check (on by default):** a second, different model reads the page too, and every
      line the two readings disagree on is listed for you to check. A reader can silently misread
      a printed word hidden under a student's circle, so check flagged lines before printing.
      Both readings run at the same time, so a page takes about as long as the slower model.
+     Waiting is capped: once the first reading is in, the check gets 30 more seconds, and a
+     page is given up after 90 s (one model call after 60 s), so a busy model cannot stall
+     the run. The progress line shows roughly how much time is left, based on the pages
+     already done.
    - While a page is being read, a status box shows each step live (which model is reading,
      retries, how long each took); expand it to see the details.
    - The model's HTML is sanitized (simple formatting tags only, no links, scripts or remote
@@ -51,7 +70,9 @@ The app has four cleaning engines (pick one in the sidebar):
 3. **AI Regeneration (~$0.03/page with the default Nano Banana 2.1, ~$0.13 with Nano Banana Pro):**
    an image model redraws the whole
    page without the answers. It can look cleaner on heavily marked pages, but it may alter
-   printed text (articles, umlauts, `ß`), so check the output.
+   printed text (articles, umlauts, `ß`), so check the output. Also offered: Nano Banana 3
+   (December 2026, same price as 2.1, higher on independent text-editing leaderboards), Nano
+   Banana 2 Lite and OpenAI's GPT-5.4 Image 2. None of these image models has a free tier.
 4. **Local OpenCV Filter (free, offline):** removes blue or colored ink by color thresholds
    and inpaints it. Works best on high-resolution photos with clearly colored pen.
 
@@ -86,12 +107,29 @@ which makes pen and print harder to tell apart.
 - **AI Regeneration**, and Detect & Erase with the OpenRouter provider, use an
   [OpenRouter key](https://openrouter.ai/keys). OpenRouter also works where the Gemini API is
   geo-blocked.
+- **Re-typeset, optional extra providers** (sidebar → "More free models"): they have their own
+  free quotas, so pages keep flowing when Google's free models are busy or used up. Models of a
+  provider without a key are simply skipped. On their free plans neither can charge you: a
+  used-up limit is an error until it resets.
+  - [Groq](https://console.groq.com/keys): an API key. Runs Qwen 3.8 27B (a preview model that
+    Groq may retire at short notice). Free plan: 100 requests a day and 1,000 output tokens a
+    minute, so about one page a minute. Groq does not train on inputs. Stay on the Free plan:
+    upgrading to Developer (with a card) turns on billing.
+  - [Cloudflare Workers AI](https://dash.cloudflare.com/?to=/:account/ai/workers-ai) → **Use
+    REST API**: your account ID and a Workers AI API token. Runs Gemma 4 26B; 10,000 free
+    "neurons" a day, about 15 per page (several hundred pages). Cloudflare does not train on or
+    keep the inputs. Stay on the Workers Free plan: only Workers Paid bills extra use.
+  - Privacy: unlike Groq and Cloudflare, the Gemini API free tier lets Google use requests
+    (photos included) to improve its products, and people may review them.
 
-Type the key in the sidebar, or configure it for the app in `.streamlit/secrets.toml` (git-ignored)
-or the environment:
+Type the keys in the sidebar, or configure them for the app in `.streamlit/secrets.toml`
+(git-ignored) or the environment:
 ```toml
 GEMINI_API_KEY = "AIza..."
 OPENROUTER_API_KEY = "sk-or-v1-..."
+CLOUDFLARE_ACCOUNT_ID = "..."
+CLOUDFLARE_API_TOKEN = "..."
+GROQ_API_KEY = "gsk_..."
 ```
 A configured key is used server-side and is never sent to the browser, but anyone who can open the
 app can then spend it.

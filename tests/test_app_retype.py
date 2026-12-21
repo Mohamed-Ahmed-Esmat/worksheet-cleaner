@@ -130,13 +130,13 @@ def _live_status_page(repo):
     photo = open(os.path.join(repo, "table_crop.png"), "rb").read()
     result = rt.RetypeResult(html="<p>x</p>", model=rt.RETYPE_CHAIN[0], verify_model=rt.RETYPE_CHAIN[1])
 
-    def slow_reading(page_bytes, api_key, verify, skip, on_progress, cancelled=None):
+    def slow_reading(page_bytes, api_key, verify, skip, on_progress, **other_options):
         on_progress("Reading with model-a...")
         time.sleep(0.8)
         on_progress("model-a read the page in 0.8 s")
         return result
 
-    def failing_reading(page_bytes, api_key, verify, skip, on_progress, cancelled=None):
+    def failing_reading(page_bytes, api_key, verify, skip, on_progress, **other_options):
         on_progress("Reading with model-a...")
         raise rt.RetypeError("No model could read the page. model-a: failed.")
 
@@ -225,7 +225,7 @@ def test_interrupted_page_is_cancelled_and_still_records_used_up_quota():
             raise Interrupted()  # what Streamlit does on Stop / rerun
 
     finished = threading.Event()
-    skip = set()
+    memory = {"gemini": set()}
 
     def work(report, cancelled):
         assert cancelled.wait(5), "the work was not told to stop"
@@ -234,8 +234,8 @@ def test_interrupted_page_is_cancelled_and_still_records_used_up_quota():
 
     with pytest.raises(Interrupted):
         app.run_with_live_status(InterruptingStatus(), "Page 1", work,
-                                 on_done=lambda f: app.remember_quota(f, skip))
-    assert finished.wait(5) and _wait_until(lambda: skip == {"model-a"})
+                                 on_done=lambda f: app.remember_quota(f, memory))
+    assert finished.wait(5) and _wait_until(lambda: memory["gemini"] == {"model-a"})
 
 
 def _wait_until(condition, seconds=5.0):
@@ -255,13 +255,130 @@ def test_remember_quota_reads_results_and_page_errors():
     app = _import_app()
     import retypeset as rt
 
-    skip = set()
+    memory = {"gemini": set(), "groq": set(), "cloudflare": set()}
     ok = Future()
-    ok.set_result(rt.RetypeResult(html="", model="m", exhausted={"model-a"}))
+    ok.set_result(rt.RetypeResult(html="", model="m", exhausted={"model-a", "groq/q"}))
     failed = Future()
     failed.set_exception(rt.RetypeError("no", {"model-b"}))
     crashed = Future()
     crashed.set_exception(ValueError("unrelated"))
     for future in (ok, failed, crashed):
-        app.remember_quota(future, skip)
-    assert skip == {"model-a", "model-b"}
+        app.remember_quota(future, memory)
+    # each model is remembered under its own provider
+    assert memory == {"gemini": {"model-a", "model-b"}, "groq": {"groq/q"}, "cloudflare": set()}
+
+
+def test_each_providers_quota_day_follows_its_own_reset_time():
+    from datetime import datetime, timezone
+
+    app = _import_app()
+    evening_in_california = datetime(2026, 11, 28, 5, 0, tzinfo=timezone.utc)
+    assert app.quota_day("gemini", evening_in_california) == "2026-11-27"  # Pacific time
+    assert app.quota_day("cloudflare", evening_in_california) == "2026-11-28"  # UTC
+    assert app.quota_day("groq", evening_in_california) == "2026-11-28"
+
+
+# ---------------------------------------------------------------------------
+# Keys of the extra providers
+# ---------------------------------------------------------------------------
+def _quota_memory_page(repo):
+    import sys
+
+    sys.path.insert(0, repo)
+    import app
+    import streamlit as st
+
+    keys = {"cloudflare_account": "a" * 32, "cloudflare_token": "t1", "groq": "gsk_one"}
+    memory = app.quota_memory("AIzaOne", keys)
+    memory["gemini"].add("gemini-x")
+    memory["cloudflare"].add("cloudflare/cf-y")
+    memory["groq"].add("groq/q-z")
+
+    def show(label, api_key, other_keys):
+        st.text(label + " " + ",".join(sorted(app.exhausted_models(api_key, other_keys))))
+
+    show("SAME KEYS", "AIzaOne", keys)
+    show("NEW GEMINI KEY", "AIzaTwo", keys)
+    show("NEW GROQ KEY", "AIzaOne", {**keys, "groq": "gsk_two"})
+    show("NEW CLOUDFLARE ACCOUNT", "AIzaOne", {**keys, "cloudflare_account": "b" * 32})
+
+
+def test_used_up_quota_is_remembered_per_provider_and_its_own_keys():
+    at = _run(_quota_memory_page)
+    assert not at.exception
+    texts = [t.value for t in at.text]
+    assert texts == [
+        "SAME KEYS cloudflare/cf-y,gemini-x,groq/q-z",
+        "NEW GEMINI KEY cloudflare/cf-y,groq/q-z",  # only Gemini's models start afresh
+        "NEW GROQ KEY cloudflare/cf-y,gemini-x",
+        "NEW CLOUDFLARE ACCOUNT gemini-x,groq/q-z",
+    ]
+
+
+SERVER_KEYS = {"CLOUDFLARE_ACCOUNT_ID": "a" * 32, "CLOUDFLARE_API_TOKEN": "server_token",
+               "GROQ_API_KEY": "gsk_server"}
+
+
+def _extra_keys_page(repo, server):
+    import json
+    import os
+    import sys
+    from unittest import mock
+
+    sys.path.insert(0, repo)
+    import app
+    import streamlit as st
+
+    names = ("CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN", "GROQ_API_KEY")
+    with mock.patch.dict(os.environ, {n: server.get(n, "") for n in names}):
+        keys = app.extra_provider_keys()
+    st.text(json.dumps(keys, sort_keys=True))
+
+
+def _keys_shown(at):
+    import json
+
+    return json.loads(at.text[0].value)
+
+
+def test_configured_cloudflare_pair_is_used_whole_never_mixed_with_a_typed_value():
+    at = _run(_extra_keys_page, server=SERVER_KEYS)
+    assert not at.exception and not at.warning
+    assert _keys_shown(at) == {"cloudflare_account": "a" * 32, "cloudflare_token": "server_token",
+                               "groq": "gsk_server"}
+
+    at.text_input(key="extra_key_cloudflare_token").input("typed_token").run()
+    assert _keys_shown(at) == {"cloudflare_account": "", "cloudflare_token": "typed_token",
+                               "groq": "gsk_server"}
+    warning = at.warning[0].value
+    assert "Cloudflare needs both" in warning and "replaces all of the app's" in warning
+
+    at.text_input(key="extra_key_cloudflare_account").input("b" * 32).run()
+    assert _keys_shown(at)["cloudflare_account"] == "b" * 32 and not at.warning
+
+
+def test_half_a_cloudflare_pair_is_pointed_out():
+    at = _run(_extra_keys_page, server={})
+    assert _keys_shown(at) == {"cloudflare_account": "", "cloudflare_token": "", "groq": ""}
+    at.text_input(key="extra_key_cloudflare_account").input("a" * 32).run()
+    warning = at.warning[0].value
+    assert "Cloudflare needs both" in warning and "replaces" not in warning
+
+
+def test_time_left_uses_the_pages_done_so_far():
+    app = _import_app()
+    # before any page is timed, the engine's first guess is used
+    assert app.time_left([], pages_after=2, elapsed=0, first_guess=10) == 30
+    # then the median page time, and the current page counts down to at least 5 s
+    assert app.time_left([4, 8, 30], pages_after=1, elapsed=2, first_guess=10) == 6 + 8
+    assert app.time_left([8], pages_after=0, elapsed=20, first_guess=10) == 5
+    assert app.format_left(12) == "about 10 s"
+    assert app.format_left(2) == "about 5 s"
+    assert app.format_left(130) == "about 2 min"
+
+
+def test_page_timer_says_when_a_late_page_will_be_given_up():
+    app = _import_app()
+    assert app.page_timer(6, expected=10, limit=90) == "6 s of about 10 s"
+    assert app.page_timer(20, expected=10, limit=90) == "20 s, slower than usual; gives up by 90 s"
+    assert app.page_timer(3, expected=None, limit=None) == "3 s"

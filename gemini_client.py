@@ -75,7 +75,7 @@ def image_part(jpeg_bytes: bytes) -> dict:
     }
 
 
-def clean_api_key(api_key: str) -> str:
+def clean_api_key(api_key: str, label: str = "Gemini API key") -> str:
     """
     Strips whitespace/zero-width characters and rejects anything but visible ASCII
     (key formats vary: classic "AIza..." keys and newer dotted ones), which would
@@ -83,9 +83,7 @@ def clean_api_key(api_key: str) -> str:
     """
     key = _INVISIBLE.sub("", api_key or "")
     if not re.fullmatch(r"[\x21-\x7e]+", key):
-        raise GeminiError(
-            "The Gemini API key contains invalid characters. Copy it again from AI Studio.", 401
-        )
+        raise GeminiError(f"The {label} contains invalid characters. Copy it again.", 401)
     return key
 
 

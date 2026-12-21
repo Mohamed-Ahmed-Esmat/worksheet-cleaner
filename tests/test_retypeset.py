@@ -34,6 +34,8 @@ def test_production_chain_order():
         "gemini-3-flash-preview",
         "gemini-3.1-flash-lite",
         "gemma-4-26b-a4b-it",
+        "groq/qwen/qwen3.8-27b",
+        "cloudflare/@cf/google/gemma-4-26b-a4b-it",
     )
 
 PAGE = (
@@ -1024,3 +1026,46 @@ def test_api_key_echoed_in_googles_error_is_redacted_everywhere(fake, app_logs):
     with pytest.raises(rt.RetypeError) as info:
         rt.transcribe_page(b"jpeg", key_value)
     assert key_value not in str(info.value) and key_value not in app_logs.text
+
+
+# ---------------------------------------------------------------------------
+# Waiting limits
+# ---------------------------------------------------------------------------
+def _slow_for(slow_models, release):
+    """A post() that answers at once, except for `slow_models`, which wait for `release`."""
+
+    def post(url, headers, json, timeout):
+        model = url.split("/models/")[1].split(":")[0]
+        if model in slow_models:
+            release.wait(10)
+        return ok(reply())
+
+    return post
+
+
+def test_slow_cross_check_is_dropped_and_the_page_keeps_its_reading():
+    release = threading.Event()
+    with mock.patch.object(gemini_client.requests, "post", side_effect=_slow_for({FLASH}, release)):
+        started = rt.time.monotonic()
+        result = rt.transcribe_page(b"jpeg", "k", check_wait=0.2, time_limit=5)
+        waited = rt.time.monotonic() - started
+    release.set()
+    assert result.model == ROBOTICS and result.verify_model is None
+    assert waited < 3
+    assert any("too slow to double-check" in note for note in result.notes)
+
+
+def test_page_gives_up_when_no_model_answers_in_time():
+    release = threading.Event()
+    slow = set(rt.RETYPE_CHAIN)
+    with mock.patch.object(gemini_client.requests, "post", side_effect=_slow_for(slow, release)):
+        with pytest.raises(rt.RetypeError, match="within 0 s"):
+            rt.transcribe_page(b"jpeg", "k", time_limit=0.3)
+    release.set()
+
+
+def test_each_model_call_has_a_short_timeout(fake):
+    f = fake(**{ROBOTICS: ok(reply())})
+    rt.transcribe_page(b"jpeg", "k", verify=False)
+    assert f.models_called == [ROBOTICS]
+    assert gemini_client.requests.post.call_args.kwargs["timeout"] == rt.READ_TIMEOUT
