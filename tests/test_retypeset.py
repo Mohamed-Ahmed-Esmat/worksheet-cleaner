@@ -1,8 +1,11 @@
 """Tests for the re-typeset engine. Gemini calls are always mocked."""
 
 import json
+import logging
 import os
 import re
+import threading
+from collections import Counter
 from unittest import mock
 
 import cv2
@@ -14,7 +17,26 @@ import requests
 import gemini_client
 import retypeset as rt
 
-ROBOTICS, FLASH, GEMMA = rt.RETYPE_CHAIN
+# The chain tests run against a fixed three-model chain, independent of the
+# production order (which test_production_chain_order pins separately).
+ROBOTICS, FLASH, GEMMA = "gemini-robotics-er-2-preview", "gemini-3-flash-preview", "gemma-4-26b-a4b-it"
+PRODUCTION_CHAIN = rt.RETYPE_CHAIN  # read before the fixture below replaces it
+
+
+@pytest.fixture(autouse=True)
+def three_model_chain(monkeypatch):
+    monkeypatch.setattr(rt, "RETYPE_CHAIN", (ROBOTICS, FLASH, GEMMA))
+
+
+def test_production_chain_order():
+    assert PRODUCTION_CHAIN == (
+        "gemini-robotics-er-2-preview",
+        "gemini-3-flash-preview",
+        "gemini-3.1-flash-lite",
+        "gemma-4-26b-a4b-it",
+        "groq/qwen/qwen3.8-27b",
+        "cloudflare/@cf/google/gemma-4-26b-a4b-it",
+    )
 
 PAGE = (
     "<h1>Grammatik</h1>"
@@ -124,7 +146,7 @@ def test_reads_with_first_model_and_checks_with_second(fake):
 
     result = rt.transcribe_page(b"jpeg", " key ")
 
-    assert f.models_called == [ROBOTICS, FLASH]
+    assert sorted(f.models_called) == sorted([ROBOTICS, FLASH])
     assert (result.model, result.verify_model) == (ROBOTICS, FLASH)
     assert result.flagged == [
         rt.LineDiff("4- cool- süß- Junge- Interessant.", "4- cool- süß- unge- Interessant.")
@@ -164,7 +186,7 @@ def test_daily_quota_error_falls_back_and_marks_model_exhausted(fake):
         GEMMA: ok(reply()),
     })
     result = rt.transcribe_page(b"jpeg", "k")
-    assert f.models_called == [ROBOTICS, FLASH, GEMMA]
+    assert set(f.models_called[:2]) == {ROBOTICS, FLASH} and f.models_called[2] == GEMMA
     assert (result.model, result.verify_model) == (FLASH, GEMMA)
     assert result.exhausted == {ROBOTICS}
     assert any("today's free quota" in n for n in result.notes)
@@ -199,7 +221,7 @@ def test_overloaded_model_is_retried_then_skipped(fake):
 def test_unusable_reply_moves_to_next_model(fake):
     f = fake(**{ROBOTICS: ok("I can't read this image."), FLASH: ok(reply()), GEMMA: ok(reply())})
     result = rt.transcribe_page(b"jpeg", "k")
-    assert result.model == FLASH and f.models_called[:2] == [ROBOTICS, FLASH]
+    assert result.model == FLASH and set(f.models_called[:2]) == {ROBOTICS, FLASH}
 
 
 def test_last_model_reads_without_cross_check(fake):
@@ -217,10 +239,11 @@ def test_failed_cross_check_still_returns_the_reading(fake):
 
 
 def test_rejected_api_key_stops_immediately(fake):
-    f = fake(**{ROBOTICS: error(400, "API key not valid. Please pass a valid API key.")})
+    rejected = error(400, "API key not valid. Please pass a valid API key.")
+    f = fake(**{ROBOTICS: rejected, FLASH: rejected, GEMMA: ok(reply())})
     with pytest.raises(rt.RetypeError, match="key was rejected"):
         rt.transcribe_page(b"jpeg", "bad")
-    assert f.models_called == [ROBOTICS]
+    assert sorted(f.models_called) == sorted([ROBOTICS, FLASH])  # Gemma is never tried
 
 
 def test_all_models_failing_raises(fake):
@@ -440,7 +463,8 @@ def test_compare_reports_line_only_in_second_reading():
 def test_cross_check_falls_through_to_gemma_when_flash_is_down(fake):
     f = fake(**{ROBOTICS: ok(reply()), FLASH: error(500, "boom"), GEMMA: ok(reply())})
     result = rt.transcribe_page(b"jpeg", "k")
-    assert f.models_called == [ROBOTICS, FLASH, FLASH, FLASH, GEMMA]
+    assert Counter(f.models_called) == {ROBOTICS: 1, FLASH: 3, GEMMA: 1}
+    assert f.models_called[-1] == GEMMA  # Gemma only after Flash gave up
     assert result.verify_model == GEMMA
 
 
@@ -460,11 +484,19 @@ def test_retired_model_404_falls_back(fake):
     assert result.model == FLASH and any("404" in n for n in result.notes)
 
 
-def test_permission_denied_403_stops_immediately(fake):
-    f = fake(**{ROBOTICS: error(403, "Permission denied")})
-    with pytest.raises(rt.RetypeError, match="key was rejected"):
-        rt.transcribe_page(b"jpeg", "k")
-    assert f.models_called == [ROBOTICS]
+def test_403_from_one_model_keeps_the_other_models_reading(fake):
+    f = fake(**{ROBOTICS: error(403, "Permission denied"), FLASH: ok(reply()), GEMMA: ok(reply())})
+    result = rt.transcribe_page(b"jpeg", "k")
+    assert result.model == FLASH and result.verify_model is None
+    assert any("key was rejected" in n for n in result.notes)
+    assert GEMMA not in f.models_called  # no more models after a rejection
+
+
+def test_403_on_the_cross_check_keeps_the_main_reading(fake):
+    fake(**{ROBOTICS: ok(reply()), FLASH: error(403, "Permission denied"), GEMMA: ok(reply())})
+    result = rt.transcribe_page(b"jpeg", "k")
+    assert result.model == ROBOTICS and result.verify_model is None
+    assert any("not double-checked" in n for n in result.notes)
 
 
 def test_last_model_note_does_not_promise_another_model(fake):
@@ -845,3 +877,195 @@ def test_nested_table_rows_stay_inside_their_own_table():
     assert rt.sanitize_html("<table><tr><td>a<tr><td>b</table>")[0] == (
         "<table><tr><td>a</td></tr><tr><td>b</td></tr></table>"
     )
+
+
+
+# ---------------------------------------------------------------------------
+# Parallel reads, progress and logging
+# ---------------------------------------------------------------------------
+def test_reading_and_cross_check_run_at_the_same_time(fake):
+    both_waiting = threading.Barrier(2, timeout=5)  # breaks (and fails the test) if run one by one
+
+    def post(url, headers, json, timeout):
+        both_waiting.wait()
+        return ok(reply())
+
+    with mock.patch.object(gemini_client.requests, "post", side_effect=post):
+        result = rt.transcribe_page(b"jpeg", "k")
+    assert (result.model, result.verify_model) == (ROBOTICS, FLASH)
+
+
+def test_progress_messages_follow_each_model(fake):
+    fake(**{ROBOTICS: [error(503, "busy"), ok(reply())], FLASH: ok(reply())})
+    messages = []
+    rt.transcribe_page(b"jpeg", "k", on_progress=messages.append)
+    assert f"Reading with {ROBOTICS}..." in messages and f"Reading with {FLASH}..." in messages
+    assert f"{ROBOTICS}: busy (HTTP 503), retrying in 2 s" in messages
+    assert any(m.startswith(f"{ROBOTICS} read the page in ") for m in messages)
+    assert any(m.startswith(f"{FLASH} read the page in ") for m in messages)
+
+
+def test_progress_reports_failures_and_pictures(fake):
+    daily = quota_error("GenerateRequestsPerDayPerProjectPerModel-FreeTier")
+    fake(**{ROBOTICS: daily, FLASH: ok(reply('<p>x</p><img data-box="154,100,385,450">')),
+            GEMMA: ok(reply())})
+    messages = []
+    rt.transcribe_page(photo(), "k", on_progress=messages.append)
+    assert any(m.startswith(f"{ROBOTICS}: today's free quota is used up") for m in messages)
+    assert "Placing the pictures..." in messages
+
+
+@pytest.fixture
+def app_logs(caplog):
+    """Captures the app's log lines even when app.py turned off propagation."""
+    logger = logging.getLogger("worksheet_cleaner")
+    logger.addHandler(caplog.handler)
+    old_level = logger.level
+    logger.setLevel(logging.INFO)
+    yield caplog
+    logger.removeHandler(caplog.handler)
+    logger.setLevel(old_level)
+
+
+def test_every_call_is_logged_with_timing_and_tokens_but_never_the_key(fake, app_logs):
+    caplog = app_logs
+    resp = ok(reply())
+    resp.json.return_value["usageMetadata"] = {
+        "promptTokenCount": 1265, "candidatesTokenCount": 420, "thoughtsTokenCount": 7,
+    }
+    fake(**{ROBOTICS: [error(503, "busy"), resp], FLASH: resp})
+    with caplog.at_level(logging.INFO, logger="worksheet_cleaner"):
+        rt.transcribe_page(b"jpeg", "AIzaSecretKey123")
+    text = caplog.text
+    assert f"{ROBOTICS} attempt 1: HTTP 503 (busy)" in text
+    assert re.search(rf"{re.escape(ROBOTICS)}: HTTP 200 in \d+\.\d s, tokens in=1265 out=420 thinking=7", text)
+    summary = re.search(r"page read in \d+\.\d s: (.*); (\d+) line\(s\) flagged", text)
+    assert summary and ROBOTICS in summary.group(1) and FLASH in summary.group(1)
+    assert "AIzaSecretKey123" not in text
+
+
+def test_failed_call_is_logged(fake, app_logs):
+    caplog = app_logs
+    fake(**{ROBOTICS: error(404, "models/x is not found"), FLASH: ok(reply()), GEMMA: ok(reply())})
+    with caplog.at_level(logging.INFO, logger="worksheet_cleaner"):
+        rt.transcribe_page(b"jpeg", "k")
+    assert f"{ROBOTICS}: HTTP 404 after" in caplog.text
+
+
+
+def test_a_quick_failure_is_replaced_without_waiting_for_the_other_read():
+    gemma_started = threading.Event()
+
+    def post(url, headers, json, timeout):
+        if ROBOTICS in url:
+            return quota_error("GenerateRequestsPerDayPerProjectPerModel-FreeTier")
+        if FLASH in url:  # the slow read: finishes only once Gemma has started
+            assert gemma_started.wait(5), "Gemma waited for Flash"
+            return ok(reply())
+        gemma_started.set()
+        return ok(reply())
+
+    with mock.patch.object(gemini_client.requests, "post", side_effect=post):
+        result = rt.transcribe_page(b"jpeg", "k")
+    assert (result.model, result.verify_model) == (FLASH, GEMMA)
+
+
+def test_best_model_stays_the_main_reading_whatever_finishes_first():
+    def post(url, headers, json, timeout):
+        if ROBOTICS in url:
+            import time
+            time.sleep(0.3)  # the best model answers last
+        return ok(reply())
+
+    with mock.patch.object(gemini_client.requests, "post", side_effect=post):
+        result = rt.transcribe_page(b"jpeg", "k")
+    assert (result.model, result.verify_model) == (ROBOTICS, FLASH)
+
+
+def test_cancel_stops_new_calls_and_keeps_the_quota_knowledge(fake):
+    cancelled = threading.Event()
+    both_in_flight = threading.Barrier(2, timeout=5)
+    calls = []
+
+    def post(url, headers, json, timeout):
+        model = url.split("/models/")[1].split(":")[0]
+        calls.append(model)
+        both_in_flight.wait()
+        cancelled.set()  # the user re-runs the app while both calls are in flight
+        return quota_error("GenerateRequestsPerDayPerProjectPerModel-FreeTier")
+
+    with mock.patch.object(gemini_client.requests, "post", side_effect=post):
+        with pytest.raises(rt.RetypeError, match="not finished") as info:
+            rt.transcribe_page(b"jpeg", "k", cancelled=cancelled)
+    assert GEMMA not in calls
+    assert info.value.exhausted == {ROBOTICS, FLASH}
+
+
+def test_failed_model_count_ignores_other_notes(fake, app_logs):
+    boxes = "".join(f'<img data-box="{10 + 60 * i},10,{60 + 60 * i},60">' for i in range(14))
+    fake(**{ROBOTICS: ok(reply("<p>x</p>" + boxes)), FLASH: ok(reply("<p>x</p>"))})
+    rt.transcribe_page(photo(), "k")
+    assert "0 model(s) failed" in app_logs.text
+
+
+def test_dropped_models_are_logged_with_their_reason(fake, app_logs):
+    fake(**{ROBOTICS: quota_error("GenerateRequestsPerDayPerProjectPerModel-FreeTier"),
+            FLASH: quota_error("GenerateRequestsPerMinutePerProjectPerModel-FreeTier"),
+            GEMMA: ok(reply())})
+    rt.transcribe_page(b"jpeg", "k")
+    text = app_logs.text
+    assert f"{ROBOTICS}: HTTP 429 (daily limit" in text and f"{FLASH}: HTTP 429 (per-minute limit" in text
+    assert f"{ROBOTICS} dropped after" in text and "today's free quota is used up" in text
+    assert re.search(r"2 model\(s\) failed \(", text)
+
+
+def test_api_key_echoed_in_googles_error_is_redacted_everywhere(fake, app_logs):
+    key_value = "AIzaSyD-ThisIsASecretKeyValue1234567"
+    echo = error(400, f"Invalid request for key {key_value}")
+    fake(**{ROBOTICS: echo, FLASH: echo, GEMMA: echo})
+    with pytest.raises(rt.RetypeError) as info:
+        rt.transcribe_page(b"jpeg", key_value)
+    assert key_value not in str(info.value) and key_value not in app_logs.text
+
+
+# ---------------------------------------------------------------------------
+# Waiting limits
+# ---------------------------------------------------------------------------
+def _slow_for(slow_models, release):
+    """A post() that answers at once, except for `slow_models`, which wait for `release`."""
+
+    def post(url, headers, json, timeout):
+        model = url.split("/models/")[1].split(":")[0]
+        if model in slow_models:
+            release.wait(10)
+        return ok(reply())
+
+    return post
+
+
+def test_slow_cross_check_is_dropped_and_the_page_keeps_its_reading():
+    release = threading.Event()
+    with mock.patch.object(gemini_client.requests, "post", side_effect=_slow_for({FLASH}, release)):
+        started = rt.time.monotonic()
+        result = rt.transcribe_page(b"jpeg", "k", check_wait=0.2, time_limit=5)
+        waited = rt.time.monotonic() - started
+    release.set()
+    assert result.model == ROBOTICS and result.verify_model is None
+    assert waited < 3
+    assert any("too slow to double-check" in note for note in result.notes)
+
+
+def test_page_gives_up_when_no_model_answers_in_time():
+    release = threading.Event()
+    slow = set(rt.RETYPE_CHAIN)
+    with mock.patch.object(gemini_client.requests, "post", side_effect=_slow_for(slow, release)):
+        with pytest.raises(rt.RetypeError, match="within 0 s"):
+            rt.transcribe_page(b"jpeg", "k", time_limit=0.3)
+    release.set()
+
+
+def test_each_model_call_has_a_short_timeout(fake):
+    f = fake(**{ROBOTICS: ok(reply())})
+    rt.transcribe_page(b"jpeg", "k", verify=False)
+    assert f.models_called == [ROBOTICS]
+    assert gemini_client.requests.post.call_args.kwargs["timeout"] == rt.READ_TIMEOUT

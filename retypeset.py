@@ -17,32 +17,62 @@ read a second time by a different model and every line where the two readers
 disagree is reported for the user to check.
 
 Models are tried in order (RETYPE_CHAIN); a model that is out of quota,
-overloaded or retired is skipped and the next one is used.
+overloaded or retired is skipped and the next one is used. The reading and the
+cross-check are independent, so the first two models read the page at the
+same time. Progress is reported through an optional callback (for a live
+status in the app) and logged (logger "worksheet_cleaner.retypeset").
 """
 
 import base64
 import html as html_lib
 import io
 import json
+import logging
 import re
+import threading
+import time
 import unicodedata
+from concurrent.futures import FIRST_COMPLETED, Future, wait
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from html.parser import HTMLParser
-from typing import Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import cv2
 import numpy as np
 
+import openai_compat_client
 from gemini_client import GeminiError, call_gemini, image_part
 
-# Best first. Robotics-ER 2 was the most faithful reader in testing (3-6 s per
-# page, free tier ~20 pages/day); Gemini 3 Flash is a fast free fallback;
-# Gemma 4 is free with no paid tier but slower (10-27 s) and often busy.
+log = logging.getLogger("worksheet_cleaner.retypeset")
+Progress = Callable[[str], None]
+
+# Best first, from a benchmark on real booklet pages (Nov 2026, free tier):
+# - Robotics-ER 2: no errors, ~3 s per page, but only ~20 free pages a day.
+# - Gemini 3 Flash Preview: 0.2% word errors, ~4 s; marked "legacy" by Google.
+# - Gemini 3.1 Flash-Lite: 0.2% word errors, ~2 s; supported until at least May 2027.
+# - Gemma 4 26B: 0.6% word errors, ~21 s; free with no paid tier.
+# Other providers, used only when their keys are set (own free quotas, so they
+# keep pages flowing when Google's free tier is busy or used up), but less
+# accurate in the same benchmark (Dec 2026), so they come last:
+# - Groq, Qwen 3.8 27B: 2.7% word errors, ~2 s; misreads some words
+#   ("Surfboard" for "Surfbrett") and copied a handwritten "Ich". Free: 100
+#   requests a day and 1,000 output tokens a minute, so about one page a minute.
+# - Cloudflare Workers AI, the same Gemma 4 26B: 6.7% word errors, ~14 s; it
+#   sees the photo at ~270 image tokens, so it blanks circled words and merges
+#   table rows. Free: ~15 of 10,000 daily neurons a page; nothing kept.
+#   (Thinking does not help: pages took over 3 minutes.)
+# Not used: Gemini 4 Hydrogen and 3.6/3.8 Flash (accurate, but their free quota
+# ran out or they were "busy" after a few pages); Flash-Lite Latest (added text
+# and leaked handwriting); Gemini 4 Argon/Carbon/Neon (no free tier); NVIDIA's
+# free models and Mistral's free tier (their terms allow using the photos).
 RETYPE_CHAIN = (
     "gemini-robotics-er-2-preview",
     "gemini-3-flash-preview",
+    "gemini-3.1-flash-lite",
     "gemma-4-26b-a4b-it",
+    "groq/qwen/qwen3.8-27b",
+    "cloudflare/@cf/google/gemma-4-26b-a4b-it",
 )
 
 RETYPE_PROMPT = """\
@@ -116,6 +146,11 @@ _PICTURE_MARGIN = 0.03       # crop this much (of the box size) around the model
 _MIN_PICTURE_PX = 24         # smaller crops are noise
 _MAX_PICTURE_AREA = 0.85     # a "picture" covering most of the photo is a misread page
 MAX_PICTURES_PER_PAGE = 12   # more is a misread page (or an attempt to bloat the PDF)
+# Waiting limits, so a busy or retrying model cannot stall the app. A healthy read
+# takes 2-21 s (Gemma on the Gemini API is the slowest).
+READ_TIMEOUT = 60       # seconds one model call may take before it is dropped
+PAGE_TIME_LIMIT = 90    # no model is started or waited for after this
+CHECK_WAIT = 30         # once one reading is in, the cross-check gets this much longer
 _MAX_TOTAL_PICTURE_AREA = 1.0  # all pictures together may not cover more than the photo
 _PICTURE_DPI = 200           # crops are scaled down to this print resolution
 _PICTURE_SPACING_CM = 0.9    # margins + line spacing around one picture block in a cell
@@ -210,44 +245,110 @@ def parse_reply(text: str) -> Tuple[str, list]:
     return html, handwriting if isinstance(handwriting, list) else []
 
 
-def _next(i: int, models: Sequence[str]) -> str:
-    return "; trying the next model." if i < len(models) - 1 else "."
+@dataclass
+class _Reading:
+    model: str
+    html: str
+    figures: List[Figure]
+    handwriting: list
+    seconds: float
 
 
-def _read_page(
-    jpeg_bytes: bytes, api_key: str, models: Sequence[str], notes: List[str], exhausted: Set[str]
-) -> Tuple[str, str, List[Figure], list, List[str]]:
+class _ReadFailure(Exception):
+    """One model could not read the page (the chain moves on)."""
+
+    def __init__(self, reason: str, daily_quota: bool = False):
+        super().__init__(reason)
+        self.reason = reason
+        self.daily_quota = daily_quota
+
+
+def run_in_daemon_thread(fn: Callable, *args, name: str = "worker") -> Future:
     """
-    Tries the models in order. Returns (model, sanitized html, pictures,
-    handwriting, models after it). Raises RetypeError if every model fails.
+    Like ThreadPoolExecutor.submit, but in a daemon thread: a model call that
+    was abandoned (the user stopped or re-ran the app) cannot hold up the
+    process when it exits.
     """
-    first_note = len(notes)
-    for i, model in enumerate(models):
+    future: Future = Future()
+
+    def target() -> None:
+        if not future.set_running_or_notify_cancel():
+            return
         try:
-            reply = call_gemini(
-                [image_part(jpeg_bytes), {"text": RETYPE_PROMPT}],
-                api_key,
-                model,
-                generation_config(model),
-            )
-            raw_html, handwriting = parse_reply(reply)
-            html, figures = sanitize_html(raw_html)
-            if not text_lines(html):
-                raise ValueError("the reply contained no printed text")
-            return model, html, figures, handwriting, list(models[i + 1:])
-        except GeminiError as e:
-            if e.is_quota and e.daily_quota:
-                exhausted.add(model)
-                notes.append(f"{model}: today's free quota is used up{_next(i, models)}")
-            elif e.is_quota:
-                notes.append(f"{model}: per-minute limit reached for this page{_next(i, models)}")
-            elif e.status in (401, 403) or "API key not valid" in str(e):
-                raise RetypeError(f"The Gemini API key was rejected: {e}", exhausted) from e
-            else:
-                notes.append(f"{model}: failed ({e}){_next(i, models)}")
-        except ValueError as e:
-            notes.append(f"{model}: unusable reply ({e}){_next(i, models)}")
-    raise RetypeError("No model could read the page. " + " ".join(notes[first_note:]), exhausted)
+            future.set_result(fn(*args))
+        except Exception as e:  # handed over to whoever waits on the future
+            future.set_exception(e)
+
+    threading.Thread(target=target, name=name, daemon=True).start()
+    return future
+
+
+provider_of = openai_compat_client.provider_of
+
+
+def all_keys(api_key: str, extra_keys: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """One keys dict for every provider; `api_key` is the Gemini key."""
+    return {**(extra_keys or {}), "gemini": api_key or ""}
+
+
+def usable_models(
+    api_key: str, extra_keys: Optional[Dict[str, str]] = None,
+    chain: Optional[Sequence[str]] = None,
+) -> List[str]:
+    """The models of `chain` (default: RETYPE_CHAIN) whose provider has all its keys."""
+    keys = all_keys(api_key, extra_keys)
+    return [m for m in (RETYPE_CHAIN if chain is None else chain)
+            if openai_compat_client.has_keys(m, keys)]
+
+
+def _ask_model(jpeg_bytes: bytes, keys: Dict[str, str], model: str, on_retry: Progress) -> str:
+    if provider_of(model) == "gemini":
+        return call_gemini(
+            [image_part(jpeg_bytes), {"text": RETYPE_PROMPT}],
+            keys.get("gemini", ""),
+            model,
+            generation_config(model),
+            timeout=READ_TIMEOUT,
+            on_retry=on_retry,
+        )
+    return openai_compat_client.call_vision(model, RETYPE_PROMPT, jpeg_bytes, keys,
+                                            timeout=READ_TIMEOUT, on_retry=on_retry)
+
+
+def _read_once(jpeg_bytes: bytes, keys: Dict[str, str], model: str, report: Progress) -> _Reading:
+    """One model reads the page. Raises _ReadFailure, or RetypeError for a rejected key."""
+    started = time.monotonic()
+    report(f"Reading with {model}...")
+    try:
+        reply = _ask_model(jpeg_bytes, keys, model, lambda message: report(f"{model}: {message}"))
+        raw_html, handwriting = parse_reply(reply)
+        html, figures = sanitize_html(raw_html)
+        if not text_lines(html):
+            raise ValueError("the reply contained no printed text")
+    except GeminiError as e:
+        seconds = time.monotonic() - started
+        if e.status in (401, 403) or "API key not valid" in str(e):
+            log.warning("%s refused the API key after %.1f s (HTTP %s)", model, seconds, e.status)
+            raise RetypeError(f"The {provider_of(model).title()} API key was rejected: {e}") from e
+        if e.is_quota and e.daily_quota:
+            failure = _ReadFailure("today's free quota is used up", daily_quota=True)
+        elif e.status == 413:  # too big for this free tier: retrying later pages won't help
+            failure = _ReadFailure("the page is too large for its free tier", daily_quota=True)
+        elif e.is_quota:
+            failure = _ReadFailure("per-minute limit reached for this page")
+        else:
+            failure = _ReadFailure(f"failed ({e})")
+        log.warning("%s dropped after %.1f s: %s", model, seconds, failure.reason)
+        report(f"{model}: {failure.reason} ({seconds:.1f} s)")
+        raise failure from e
+    except ValueError as e:
+        seconds = time.monotonic() - started
+        log.warning("%s dropped after %.1f s: unusable reply (%s)", model, seconds, e)
+        report(f"{model}: unusable reply ({seconds:.1f} s)")
+        raise _ReadFailure(f"unusable reply ({e})") from e
+    seconds = time.monotonic() - started
+    report(f"{model} read the page in {seconds:.1f} s")
+    return _Reading(model, html, figures, handwriting, seconds)
 
 
 def transcribe_page(
@@ -255,54 +356,159 @@ def transcribe_page(
     api_key: str,
     verify: bool = True,
     skip: Iterable[str] = (),
-    chain: Sequence[str] = RETYPE_CHAIN,
+    chain: Optional[Sequence[str]] = None,
+    on_progress: Optional[Progress] = None,
+    cancelled: Optional[threading.Event] = None,
+    extra_keys: Optional[Dict[str, str]] = None,
+    time_limit: float = PAGE_TIME_LIMIT,
+    check_wait: float = CHECK_WAIT,
 ) -> RetypeResult:
     """
     Reads one worksheet photo into sanitized HTML. With `verify`, a second,
-    different model reads it too and disagreeing lines are reported.
-    `skip` lists models known to be out of quota (from earlier pages).
+    different model reads it too (at the same time) and disagreeing lines are
+    reported. `api_key` is the Gemini API key; `extra_keys` holds the keys of
+    other providers ("groq", "cloudflare_token", "cloudflare_account"). Models
+    whose provider has no key are left out. `skip` lists models known to be out
+    of quota (from earlier pages).
+    `on_progress` receives short status messages; it may be called from worker
+    threads. Once `cancelled` is set, no further model is started and the page
+    ends with a RetypeError (which still carries the quota knowledge gained).
+    The page never waits longer than `time_limit` seconds, and once the first
+    reading is in, the cross-check gets at most `check_wait` more seconds; a
+    model still running then is left to finish in the background, unused.
     """
-    notes: List[str] = []
-    exhausted: Set[str] = set()
+    report = on_progress or (lambda message: None)
+    started = time.monotonic()
+    chain = list(RETYPE_CHAIN if chain is None else chain)
+    keys = all_keys(api_key, extra_keys)
+    usable = usable_models(api_key, extra_keys, chain)
+    if not usable:
+        raise RetypeError("No API key is set for any of the models.")
     skip = set(skip)
-    models = [m for m in chain if m not in skip]
-    if not models:
+    pending = [m for m in usable if m not in skip]
+    if skip:
+        log.info("skipping %s (daily free quota used up earlier)", ", ".join(sorted(skip)))
+    if len(usable) < len(chain):
+        log.debug("no key for %s", ", ".join(m for m in chain if m not in usable))
+    if not pending:
         raise RetypeError("Every model's free quota is used up for now. Try again later.")
 
-    model, html, figures, handwriting, rest = _read_page(
-        jpeg_bytes, api_key, models, notes, exhausted
-    )
+    notes: List[str] = []
+    exhausted: Set[str] = set()
+    readings: List[_Reading] = []
+    failed: List[str] = []
+    rejected: Optional[RetypeError] = None  # the first rejection (raised if nothing read the page)
+    running: Dict[Future, str] = {}
+    need = 2 if verify else 1
+    thread_name = threading.current_thread().name
+    deadline = started + time_limit
+    check_deadline: Optional[float] = None  # set when the first reading is in
+    timed_out: List[str] = []
+
+    def out_of_time() -> bool:
+        now = time.monotonic()
+        return now >= deadline or (check_deadline is not None and now >= check_deadline)
+
+    def fill_slots() -> None:
+        # Keep `need` reads going: a model that fails is replaced at once, so a
+        # quick failure (e.g. out of quota) does not wait for the slower read.
+        # The two readings must come from different models (the same model served
+        # by two providers would repeat its own mistakes).
+        while len(running) + len(readings) < need and not (cancelled and cancelled.is_set()):
+            if out_of_time():
+                return
+            in_use = {openai_compat_client.base_model(m) for m in running.values()}
+            in_use |= {openai_compat_client.base_model(r.model) for r in readings}
+            model = next((m for m in pending if openai_compat_client.base_model(m) not in in_use),
+                         None)
+            if model is None:
+                return
+            pending.remove(model)
+            future = run_in_daemon_thread(_read_once, jpeg_bytes, keys, model, report,
+                                          name=f"{thread_name}:{model}")
+            running[future] = model
+
+    fill_slots()
+    while running:
+        limit = deadline if check_deadline is None else min(deadline, check_deadline)
+        done, _ = wait(running, timeout=max(0.0, limit - time.monotonic()),
+                       return_when=FIRST_COMPLETED)
+        if not done:  # out of time: stop waiting for the models still running
+            timed_out = list(running.values())
+            waited = time.monotonic() - started
+            log.warning("stopped waiting for %s after %.1f s", ", ".join(timed_out), waited)
+            report(f"Stopped waiting for {', '.join(timed_out)} after {waited:.0f} s")
+            running.clear()
+            break
+        for future in done:
+            model = running.pop(future)
+            try:
+                readings.append(future.result())
+            except _ReadFailure as failure:
+                failed.append(model)
+                if failure.daily_quota:
+                    exhausted.add(model)
+                more = "; trying the next model." if pending else "."
+                notes.append(f"{model}: {failure.reason}{more}")
+            except RetypeError as e:
+                failed.append(model)
+                rejected = rejected or e
+                notes.append(f"{model}: {e}.")
+                # The key belongs to the whole provider: skip its other models.
+                provider = provider_of(model)
+                pending[:] = [m for m in pending if provider_of(m) != provider]
+        if readings and check_deadline is None:
+            check_deadline = time.monotonic() + check_wait
+        fill_slots()
+
+    if cancelled and cancelled.is_set() and len(readings) < need:
+        log.info("page abandoned after %.1f s (the app was stopped or re-run)",
+                 time.monotonic() - started)
+        raise RetypeError("The page was not finished (the app was stopped or re-run).", exhausted)
+    if not readings:
+        if rejected is not None:
+            raise RetypeError(str(rejected), exhausted) from rejected
+        if timed_out:
+            raise RetypeError(
+                f"No model finished reading the page within {time_limit:.0f} s, so it was "
+                "skipped. The models may be busy; try this page again in a minute. "
+                + " ".join(notes), exhausted)
+        raise RetypeError("No model could read the page. " + " ".join(notes), exhausted)
+    readings.sort(key=lambda r: chain.index(r.model))  # best model's reading first
+    primary = readings[0]
     result = RetypeResult(
-        html=html, model=model, handwriting=handwriting, figures=figures, notes=notes,
-        exhausted=exhausted,
+        html=primary.html, model=primary.model, handwriting=primary.handwriting,
+        figures=primary.figures, notes=notes, exhausted=exhausted,
     )
-    if verify:
-        _cross_check(result, jpeg_bytes, api_key, rest)
+    if len(readings) > 1:
+        result.verify_model = readings[1].model
+        result.flagged = compare_readings(primary.html, readings[1].html)
+    elif verify and timed_out:
+        notes.append(f"{', '.join(timed_out)} was too slow to double-check the text, so it "
+                     "was not double-checked.")
+    elif verify:
+        reason = "No second model could read the page" if failed else \
+            "No second model was available"
+        notes.append(f"{reason}, so the text was not double-checked.")
+
     # Pictures go in last: the cross-check compares text only.
+    if any(f.box for f in result.figures):
+        report("Placing the pictures...")
     result.html = embed_figures(result.html, result.figures, jpeg_bytes)
     boxed = sum(1 for f in result.figures if f.box)
     if boxed > MAX_PICTURES_PER_PAGE:
         result.notes.append(
             f"The page has {boxed} pictures; only the first {MAX_PICTURES_PER_PAGE} were copied."
         )
+    log.info(
+        "page read in %.1f s: %s; %d line(s) flagged, %d/%d picture(s) placed, "
+        "%d model(s) failed%s",
+        time.monotonic() - started,
+        ", ".join(f"{r.model} {r.seconds:.1f} s" for r in readings),
+        len(result.flagged), sum(f.embedded for f in result.figures), len(result.figures),
+        len(failed), f" ({', '.join(failed)})" if failed else "",
+    )
     return result
-
-
-def _cross_check(result: RetypeResult, jpeg_bytes: bytes, api_key: str, rest: List[str]) -> None:
-    if not rest:
-        result.notes.append("No second model was available, so the text was not double-checked.")
-        return
-    try:
-        verify_model, other_html, _, _, _ = _read_page(
-            jpeg_bytes, api_key, rest, result.notes, result.exhausted
-        )
-    except RetypeError:
-        result.notes.append(
-            "No second model could read the page, so the text was not double-checked."
-        )
-        return
-    result.verify_model = verify_model
-    result.flagged = compare_readings(result.html, other_html)
 
 
 # ---------------------------------------------------------------------------
